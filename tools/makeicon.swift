@@ -6,7 +6,15 @@ import ImageIO
 import UniformTypeIdentifiers
 
 let S: CGFloat = 1024
-let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/tmp/icon_1024.png"
+
+// swift 解释器会在 CommandLine.arguments 中放入前端参数，用户参数位于 "--" 之后。
+let userArguments: [String]
+if let separatorIndex = CommandLine.arguments.firstIndex(of: "--") {
+    userArguments = Array(CommandLine.arguments[(separatorIndex + 1)...])
+} else {
+    userArguments = Array(CommandLine.arguments.dropFirst())
+}
+let outPath = userArguments.first ?? "/tmp/icon_1024.png"
 
 func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
     CGColor(red: r / 255, green: g / 255, blue: b / 255, alpha: a)

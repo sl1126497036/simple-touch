@@ -49,11 +49,26 @@ fi
 echo "==> 5/6 安装开机自启"
 mkdir -p "$HOME/Library/LaunchAgents"
 sed "s|__APP_PATH__|$APP|g" "$PLIST_SRC" > "$PLIST_DST"
-# 旧版本进程占着同一个触摸设备，先结束再装，否则两个实例会重复触发手势
-pkill -f "SimpleTouch.app/Contents/MacOS/SimpleTouch" 2>/dev/null || true
-pkill -f "Simple Touch.app/Contents/MacOS/SimpleTouch" 2>/dev/null || true
-sleep 0.4
+
+# 先停止守护任务，避免应用退出过程中被 LaunchAgent 重新拉起。
 launchctl bootout "$DOMAIN/com.simpletouch.app" 2>/dev/null || true
+
+# 旧进程占着触摸设备和事件监听，必须等它退出后再启动新版本。
+# 部分环境下 pkill 无法通过 sysmond 获取进程列表，改用 pgrep 取 PID 后直接 kill。
+PIDS="$(pgrep -x SimpleTouch 2>/dev/null || true)"
+if [ -n "$PIDS" ]; then
+  kill -TERM $PIDS 2>/dev/null || true
+  for _ in $(seq 1 30); do
+    pgrep -x SimpleTouch >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  REMAINING="$(pgrep -x SimpleTouch 2>/dev/null || true)"
+  if [ -n "$REMAINING" ]; then
+    kill -KILL $REMAINING 2>/dev/null || true
+  fi
+fi
+sleep 0.3
+
 # 旧版脚本用过 unload -w，会把服务写成禁用状态，bootstrap 之前必须显式打开
 launchctl enable "$DOMAIN/com.simpletouch.app" 2>/dev/null || true
 launchctl bootstrap "$DOMAIN" "$PLIST_DST" 2>/dev/null || launchctl load -w "$PLIST_DST"
@@ -64,12 +79,12 @@ sleep 0.5
 launchctl kickstart -k "$DOMAIN/com.simpletouch.app" 2>/dev/null || true
 sleep 0.8
 # launchd 有时在 GUI 域无法取得授权上下文，改用 open 启动
-if ! pgrep -f "Simple Touch.app/Contents/MacOS/SimpleTouch" >/dev/null; then
+if ! pgrep -x SimpleTouch >/dev/null; then
   open "$APP" 2>/dev/null || true
   sleep 1.2
 fi
-if pgrep -f "Simple Touch.app/Contents/MacOS/SimpleTouch" >/dev/null; then
-  echo "    运行中 (pid $(pgrep -f 'Simple Touch.app/Contents/MacOS/SimpleTouch' | head -1))"
+if pgrep -x SimpleTouch >/dev/null; then
+  echo "    运行中 (pid $(pgrep -x SimpleTouch | head -1))"
 else
   echo "    未启动，见 /tmp/simpletouch-app.log"
 fi

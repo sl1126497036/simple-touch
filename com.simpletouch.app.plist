@@ -8,13 +8,13 @@
 	<!--
 	  open 不透传应用退出码，launchd 的 KeepAlive 判断不了进程是否正常退出，
 	  所以用一层循环脚本守护：open -W 等到应用退出后再进下一轮。
-	  -W 同时保证登录瞬间失败（LaunchServices 未就绪）时下一轮还会重试。
+	  若 open 因已有实例运行而提前返回，先用 pgrep 等待该实例退出，避免反复拉起。
 	-->
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>while true; do /usr/bin/open -g -W -a "__APP_PATH__"; sleep 5; done</string>
+		<string>while true; do /usr/bin/open -g -W -a "__APP_PATH__"; while pgrep -x SimpleTouch &gt;/dev/null 2&gt;&amp;1; do sleep 2; done; sleep 5; done</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

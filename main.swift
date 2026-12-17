@@ -880,6 +880,7 @@ enum ActionRunner {
 ///
 /// open 不透传应用的退出码，launchd 的 KeepAlive 判断不了进程是否异常结束，
 /// 所以守护交给循环脚本：open -W 等到应用退出后再进下一轮。
+/// 若 open 因已有实例运行而提前返回，脚本先等待该实例退出，避免反复启动竞争实例。
 /// 登录瞬间 LaunchServices 未就绪、进程被系统杀掉，5 秒后都会重来。
 /// 用户主动退出前卸载 job，不会被弹回来。
 enum LaunchAtLogin {
@@ -944,7 +945,7 @@ enum LaunchAtLogin {
           <array>
             <string>/bin/sh</string>
             <string>-c</string>
-            <string>while true; do /usr/bin/open -g -W -a "\(Bundle.main.bundlePath)"; sleep 5; done</string>
+            <string>while true; do /usr/bin/open -g -W -a "\(Bundle.main.bundlePath)"; while pgrep -x SimpleTouch &gt;/dev/null 2&gt;&amp;1; do sleep 2; done; sleep 5; done</string>
           </array>
           <key>RunAtLoad</key><true/>
           <key>ThrottleInterval</key><integer>10</integer>
@@ -978,12 +979,77 @@ enum LaunchAtLogin {
     }
 }
 
+// MARK: - 单实例与重启
+
+/// 用排他文件锁防止 LaunchAgent 和手动启动竞争出两个进程。
+/// 进程退出时系统自动释放锁，不需要额外清理锁文件。
+enum SingleInstance {
+    private static var lockFD: Int32 = -1
+
+    static func acquire() -> Bool {
+        let directory = ConfigStore.directory
+        try? FileManager.default.createDirectory(
+            atPath: directory,
+            withIntermediateDirectories: true
+        )
+
+        let path = "\(directory)/app.lock"
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else {
+            // 锁文件无法打开通常是目录权限异常；不能因此让手势功能完全无法启动。
+            return true
+        }
+
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return false
+        }
+
+        lockFD = fd
+        return true
+    }
+}
+
+/// 等当前进程完全退出后再通过 LaunchServices 启动，避免新旧实例重叠。
+enum AppRelauncher {
+    static func schedule() {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let bundlePath = Bundle.main.bundlePath
+        let script = #"""
+        pid=$1
+        bundle=$2
+        waited=0
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
+          sleep 0.1
+          waited=$((waited + 1))
+        done
+        /usr/bin/open -a "$bundle"
+        """#
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c", script, "simple-touch-relaunch", String(pid), bundlePath
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            Log.err("重启助手启动失败：\(error.localizedDescription)")
+        }
+    }
+}
+
 // MARK: - 菜单栏
 
 final class StatusBarController: NSObject {
     private let item: NSStatusItem
     private let onSettings: () -> Void
     private let onReload: () -> Void
+    private let onRestart: () -> Void
     private let onQuit: () -> Void
     private var appearanceObserver: NSKeyValueObservation?
     private var buttonObserver: NSKeyValueObservation?
@@ -994,9 +1060,11 @@ final class StatusBarController: NSObject {
 
     init(onSettings: @escaping () -> Void,
          onReload: @escaping () -> Void,
+         onRestart: @escaping () -> Void,
          onQuit: @escaping () -> Void) {
         self.onSettings = onSettings
         self.onReload = onReload
+        self.onRestart = onRestart
         self.onQuit = onQuit
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
@@ -1047,7 +1115,11 @@ final class StatusBarController: NSObject {
 
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: "退出 Simple Touch", action: #selector(quitTapped), keyEquivalent: "q")
+        let restart = NSMenuItem(title: "重启", action: #selector(restartTapped), keyEquivalent: "r")
+        restart.target = self
+        menu.addItem(restart)
+
+        let quit = NSMenuItem(title: "退出", action: #selector(quitTapped), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
 
@@ -1136,6 +1208,7 @@ final class StatusBarController: NSObject {
 
     @objc private func settingsTapped() { onSettings() }
     @objc private func reloadTapped() { onReload() }
+    @objc private func restartTapped() { onRestart() }
     @objc private func quitTapped() { onQuit() }
 
     @objc private func openConfigTapped() {
@@ -1165,6 +1238,8 @@ final class StatusBarController: NSObject {
 
 final class Engine {
     private var devices: [MTDeviceRef] = []
+    private var deviceList: CFArray?
+    private var createDeviceListFn: CreateListFn?
     private var stopFn: DeviceStopFn?
     private var startFn: StartStopFn?
     private var frameRegister: RegisterFn?
@@ -1324,6 +1399,7 @@ final class Engine {
         }
 
         let createList = unsafeBitCast(s1, to: CreateListFn.self)
+        createDeviceListFn = createList
         frameRegister = unsafeBitCast(s2, to: RegisterFn.self)
         startFn = unsafeBitCast(s3, to: StartStopFn.self)
         stopFn = unsafeBitCast(s4, to: DeviceStopFn.self)
@@ -1332,6 +1408,7 @@ final class Engine {
             Log.err("未发现触摸设备：确认鼠标已连接")
             return false
         }
+        deviceList = list
 
         Log.info("[触摸] 触点结构体 \(MemoryLayout<MTFinger>.size) 字节")
 
@@ -1402,19 +1479,23 @@ final class Engine {
             return 0
         }
         Engine.contactCallback = cb
+        attachTouchDevices(list)
+        return !devices.isEmpty
+    }
 
+    private func attachTouchDevices(_ list: CFArray) {
         let total = CFArrayGetCount(list)
         for i in 0..<total {
             guard let raw = CFArrayGetValueAtIndex(list, i) else { continue }
             let dev = UnsafeMutableRawPointer(mutating: raw)
             devices.append(dev)
-            frameRegister?(dev, cb)
+            frameRegister?(dev, Engine.contactCallback)
             startFn?(dev, 0)
         }
 
-        guard !devices.isEmpty else { return false }
-        Log.info("已接管 \(devices.count) 个触摸设备")
-        return true
+        if !devices.isEmpty {
+            Log.info("已接管 \(devices.count) 个触摸设备")
+        }
     }
 
     private func installEventTap() -> Bool {
@@ -1739,7 +1820,7 @@ final class Engine {
         guard now - lastRecoveryAt >= 1.0 else { return }
         lastRecoveryAt = now
         Log.info("重新接管：\(reason)")
-        restartTouchDevices()
+        reloadTouchDevices()
         guard rebuildEventTap() else {
             abort("事件监听重建失败", stopDaemon: !AXIsProcessTrusted())
             return
@@ -1748,12 +1829,21 @@ final class Engine {
         SwipeEngine.shared.reset()
     }
 
-    /// 唤醒后触摸设备需要重新 start，否则回调不再触发
-    private func restartTouchDevices() {
-        guard !devices.isEmpty else { return }
+    /// 唤醒后重新枚举并接管触摸设备。
+    /// 系统可能在睡眠期间重建 HID 设备，只对旧引用执行 stop/start 不一定恢复回调。
+    private func reloadTouchDevices() {
         for dev in devices { stopFn?(dev) }
         usleep(30_000)
-        for dev in devices { startFn?(dev, 0) }
+        for dev in devices { frameRegister?(dev, nil) }
+        devices.removeAll()
+        deviceList = nil
+
+        guard let list = createDeviceListFn?(), CFArrayGetCount(list) > 0 else {
+            Log.err("唤醒后未重新发现触摸设备")
+            return
+        }
+        deviceList = list
+        attachTouchDevices(list)
     }
 
     /// 重建而不是重新 enable：全新创建的 tap 不会停在“启用但不放行”的中间态
@@ -1942,6 +2032,11 @@ let config = ConfigStore.load()
 let dryRun = argv.contains("--dry-run")
 let verbose = argv.contains("--verbose") || config.tuning.debug
 
+guard SingleInstance.acquire() else {
+    Log.err("已有 Simple Touch 实例运行，本次启动退出")
+    exit(0)
+}
+
 // 退出前要松开可能按住的 F11，所以信号处理走主队列，不在信号上下文里直接退出
 var exitSignalSources: [DispatchSourceSignal] = []
 for sig in [SIGINT, SIGTERM] {
@@ -1974,9 +2069,7 @@ guard engine.start() else {
     exit(1)
 }
 
-// 用户退出过一次之后守护 job 是卸载状态，手动打开时补回来
 if !dryRun {
-    LaunchAtLogin.ensureRegistered()
     ActionRunner.clearStaleKeyState()
 }
 
@@ -2003,7 +2096,13 @@ let statusBar = StatusBarController(
     onReload: {
         let fresh = ConfigStore.load()
         engine.applyConfig(fresh)
-        
+    },
+    onRestart: {
+        Log.info("从状态栏重启")
+        engine.shutdown()
+        ActionRunner.releaseHeldKeys()
+        AppRelauncher.schedule()
+        exit(0)
     },
     onQuit: {
         Log.info("退出")
@@ -2015,15 +2114,25 @@ let statusBar = StatusBarController(
 )
 _ = statusBar
 
+// 等 NSApplication 完成启动后再注册 LaunchAgent。
+// 启动过程中 bootstrap 会通过 RunAtLoad 立即触发 open，过早注册可能在
+// LaunchServices 合并实例前拉起第二个进程。
+if !dryRun {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        LaunchAtLogin.ensureRegistered()
+    }
+}
+
 // 睡眠唤醒后触摸设备与事件监听都可能失效：设备不再上报触点，
 // 监听被系统禁用后事件直接放行，表现就是鼠标正常而手势没反应。
-// 唤醒后统一重建一次，触摸设备与监听都换新的。
+// 第一次等待设备重新枚举；若系统恢复较慢，数秒后再完整重建一次。
 let workspaceCenter = NSWorkspace.shared.notificationCenter
 for wakeName in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
     workspaceCenter.addObserver(forName: wakeName, object: nil, queue: .main) { _ in
-        // 唤醒后系统重新枚举设备需要一点时间，稍后再接管
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            engine.recover("系统唤醒")
+        for delay in [1.5, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                engine.recover("系统唤醒 \(String(format: "%.1f", delay)) 秒")
+            }
         }
     }
 }
